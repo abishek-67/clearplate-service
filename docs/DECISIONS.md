@@ -35,3 +35,26 @@
   - Eliminates the operational overhead and startup latency of a separate ZooKeeper container in `docker-compose.yml`.
   - Aligns with modern Apache Kafka architecture (ZooKeeper removal in Kafka 4.x).
   - Simplifies metadata quorum management and health checks while maintaining full Kafka protocol compatibility with `spring-kafka`.
+
+---
+
+## ADR-004: Store SHA-256 Hashed Refresh Tokens with Single-Use Rotation
+
+- **Status:** Accepted
+- **Context:** Refresh tokens are long-lived credentials stored in PostgreSQL (`refresh_tokens`). Storing plaintext refresh tokens in the database would allow an attacker with read access to database backups or SQL read replicas to immediately mint new access tokens.
+- **Decision:** Generate high-entropy opaque refresh tokens (`SecureRandom`, 256 bits) returned to the client once, persist only their **SHA-256 hex digest** (`VARCHAR(64)`) in `refresh_tokens.token_hash`, and enforce **single-use rotation** under a row lock (`FOR UPDATE`) on `POST /api/v1/auth/refresh`.
+- **Rationale:**
+  - Because the raw refresh token already has 256 bits of cryptographic entropy, fast deterministic SHA-256 hashing is sufficient for `O(1)` indexed lookup without needing slow per-token salting (unlike user passwords, which still use BCrypt).
+  - Rotating and revoking the previous refresh token on each `/refresh` call limits the blast radius of a leaked token and enables immediate rejection (`401`) if a revoked token is replayed.
+
+---
+
+## ADR-005: Standardize API Errors with RFC 7807 `ProblemDetail`
+
+- **Status:** Accepted
+- **Context:** Inconsistent ad-hoc error JSON structures across validation errors, domain conflicts, and Spring Security filter failures make client error handling brittle and risk leaking internal exception messages or stack traces.
+- **Decision:** Centralize exception mapping in `@RestControllerAdvice` (`GlobalExceptionHandler`) and Spring Security's `AuthenticationEntryPoint`/`AccessDeniedHandler` to emit **RFC 7807 `ProblemDetail`** (`application/problem+json`) with stable `errorCode` and `timestamp` extension fields.
+- **Rationale:**
+  - Provides a uniform, standards-compliant error contract (`type`, `title`, `status`, `detail`, `instance`, `errorCode`, `timestamp`, plus `errors` on `400` validation failures).
+  - Separates client-facing machine-readable codes (e.g., `EMAIL_ALREADY_EXISTS`, `REFRESH_TOKEN_REVOKED`, `VALIDATION_ERROR`) from internal stack traces logged server-side.
+

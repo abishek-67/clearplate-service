@@ -46,5 +46,6 @@ app:
   jwt:
     secret: ${JWT_SECRET:dev-clearplate-jwt-secret-key-change-in-production-32bytes}
     expiration-minutes: ${JWT_EXPIRATION_MINUTES:60}
+    refresh-expiration-days: ${JWT_REFRESH_EXPIRATION_DAYS:7}
   order:
     hold-ttl-minutes: 5
