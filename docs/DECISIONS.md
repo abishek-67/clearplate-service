@@ -58,3 +58,37 @@
   - Provides a uniform, standards-compliant error contract (`type`, `title`, `status`, `detail`, `instance`, `errorCode`, `timestamp`, plus `errors` on `400` validation failures).
   - Separates client-facing machine-readable codes (e.g., `EMAIL_ALREADY_EXISTS`, `REFRESH_TOKEN_REVOKED`, `VALIDATION_ERROR`) from internal stack traces logged server-side.
 
+---
+
+## ADR-006: Nearby Geo-Discovery via Bounding-Box Pre-Filter and Haversine in PostgreSQL
+
+- **Status:** Accepted
+- **Context:** Nearby clearance discovery (`GET /api/v1/listings/nearby`) must filter active stores and listings within a radius (`radiusKm`) and sort by distance without requiring PostGIS extensions in lightweight container environments.
+- **Decision:** Compute a lat/lng bounding box in `ListingService` and execute a native PostgreSQL query applying `s.latitude BETWEEN :minLat AND :maxLat AND s.longitude BETWEEN :minLng AND :maxLng` before evaluating the spherical Haversine distance (`6371.0 * acos(LEAST(1.0, GREATEST(-1.0, ...)))`) and sorting by `distanceKm ASC`.
+- **Rationale:**
+  - Range predicates on `latitude` and `longitude` discard distant stores cheaply before trigonometric calculations run.
+  - Clamping the `acos()` argument to `[-1.0, 1.0]` prevents PostgreSQL domain errors from IEEE-754 rounding when a store sits at the exact query coordinates.
+  - Pure standard PostgreSQL SQL works identically across local Docker, Testcontainers `postgres:16-alpine`, and managed Postgres instances.
+
+---
+
+## ADR-007: Time-Decay Last-Hour Pricing with a 20% Original Price Floor
+
+- **Status:** Accepted
+- **Context:** As a listing approaches the end of its pickup window (`pickup_end`), unsold food becomes waste, so merchants benefit from automated final-30-minute markdowns without manually editing prices—while protecting against runaway negative or near-zero pricing.
+- **Decision:** Implement a pure `DynamicPricingService` that applies an additional 15% discount off `clearancePriceCents` when `<= 30 minutes` remain before `pickupEnd`, floored at `20%` of `originalPriceCents` (and never exceeding `clearancePriceCents`).
+- **Rationale:**
+  - Keeping pricing calculation in a stateless, clock-injectable Java service guarantees deterministic unit testing and consistent `effectivePriceCents` computation across store views, nearby search, and future checkout locking.
+
+---
+
+## ADR-008: Eliminate N+1 Queries via Single-Query Native Projection and `JOIN FETCH`
+
+- **Status:** Accepted
+- **Context:** With `spring.jpa.open-in-view=false`, iterating over `ClearanceListing` entities and lazily accessing `listing.getStore().getName()` or `store.getOwner()` either triggers `N+1` queries or throws `LazyInitializationException`.
+- **Decision:** Use a single native `JOIN` query returning a flat Spring Data interface projection (`NearbyListingProjection`) for nearby discovery, and `JOIN FETCH` JPQL queries for store/listing entity reads (`findActiveByStoreId`, `findByIdWithStoreAndOwner`, `findActiveByIdWithOwner`).
+- **Rationale:**
+  - Fetching a page of nearby listings executes at most 2 SQL statements (data query + count query) regardless of page size or number of distinct stores.
+  - Prevents hidden lazy-loading round trips during flash-sale traffic spikes.
+
+
