@@ -1,0 +1,50 @@
+spring:
+  application:
+    name: clearplate-service
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/clearplate}
+    username: ${DB_USERNAME:clearplate}
+    password: ${DB_PASSWORD:clearplate_dev}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:dev-clearplate-jwt-secret-key-change-in-production-32bytes}
+    expiration-minutes: ${JWT_EXPIRATION_MINUTES:60}
+  order:
+    hold-ttl-minutes: 5
