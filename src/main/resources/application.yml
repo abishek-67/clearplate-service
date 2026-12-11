@@ -1,3 +1,7 @@
+server:
+  tomcat:
+    max-keep-alive-requests: 10000
+
 spring:
   application:
     name: clearplate-service
@@ -34,7 +38,12 @@ spring:
     producer:
       acks: all
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      group-id: clearplate-notification-group
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
 
 management:
   endpoints:
@@ -51,3 +60,14 @@ app:
     hold-ttl-minutes: 5
     expiry-sweep-ms: 30000
     expiry-batch-size: 50
+  cache:
+    nearby-ttl-seconds: 15
+  rate-limit:
+    enabled: true
+    orders-limit: 60
+    orders-window-seconds: 60
+    auth-limit: 300
+    auth-window-seconds: 60
+  outbox:
+    poll-ms: 1000
+    batch-size: 50

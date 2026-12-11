@@ -10,10 +10,15 @@ import com.clearplate.clearance.listing.ClearanceListing;
 import com.clearplate.clearance.listing.ClearanceListingRepository;
 import com.clearplate.clearance.listing.DynamicPricingService;
 import com.clearplate.clearance.listing.ListingStatus;
+import com.clearplate.clearance.listing.NearbyCacheService;
+import com.clearplate.clearance.listing.StockCacheService;
+import com.clearplate.clearance.listing.StockUpdatePublisher;
+import com.clearplate.clearance.listing.dto.StockUpdateEvent;
 import com.clearplate.clearance.order.dto.CreateOrderRequest;
 import com.clearplate.clearance.order.dto.OrderItemRequest;
 import com.clearplate.clearance.order.dto.OrderResponse;
 import com.clearplate.clearance.order.dto.RedeemOrderRequest;
+import com.clearplate.clearance.outbox.OutboxService;
 import com.clearplate.clearance.store.Store;
 import com.clearplate.clearance.store.StoreRepository;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -24,6 +29,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,7 +49,9 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @EnableConfigurationProperties(OrderProperties.class)
@@ -57,8 +65,13 @@ public class OrderService {
     private final StoreRepository storeRepository;
     private final UserRepository userRepository;
     private final DynamicPricingService dynamicPricingService;
+    private final StockCacheService stockCacheService;
+    private final NearbyCacheService nearbyCacheService;
+    private final StockUpdatePublisher stockUpdatePublisher;
+    private final OutboxService outboxService;
     private final OrderProperties orderProperties;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
 
     public OrderService(
             OrderRepository orderRepository,
@@ -67,8 +80,13 @@ public class OrderService {
             StoreRepository storeRepository,
             UserRepository userRepository,
             DynamicPricingService dynamicPricingService,
+            StockCacheService stockCacheService,
+            NearbyCacheService nearbyCacheService,
+            StockUpdatePublisher stockUpdatePublisher,
+            OutboxService outboxService,
             OrderProperties orderProperties,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager
     ) {
         this.orderRepository = orderRepository;
         this.idempotencyKeyRepository = idempotencyKeyRepository;
@@ -76,125 +94,160 @@ public class OrderService {
         this.storeRepository = storeRepository;
         this.userRepository = userRepository;
         this.dynamicPricingService = dynamicPricingService;
+        this.stockCacheService = stockCacheService;
+        this.nearbyCacheService = nearbyCacheService;
+        this.stockUpdatePublisher = stockUpdatePublisher;
+        this.outboxService = outboxService;
         this.orderProperties = orderProperties;
         this.objectMapper = objectMapper;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
     public record CreateOrderResult(int statusCode, OrderResponse response) {
     }
 
-    @Transactional
     public CreateOrderResult createOrder(UUID userId, String rawIdempotencyKey, CreateOrderRequest request) {
         String idempotencyKey = validateIdempotencyKey(rawIdempotencyKey);
         String requestHash = hashRequest(request);
 
         var existingKey = idempotencyKeyRepository.findByUserIdAndIdempotencyKey(userId, idempotencyKey);
         if (existingKey.isPresent()) {
-            IdempotencyKey saved = existingKey.get();
-            if (!saved.getRequestHash().equals(requestHash)) {
-                throw new ConflictException(
-                        "IDEMPOTENCY_KEY_CONFLICT",
-                        "Idempotency-Key was already used with a different request payload"
-                );
-            }
-            return new CreateOrderResult(saved.getResponseStatus(), deserializeResponse(saved.getResponseBody()));
+            return resolveIdempotencyReplay(existingKey.get(), requestHash);
         }
 
         Map<UUID, Integer> requestedQuantities = extractUniqueQuantities(request.items());
-        List<UUID> sortedListingIds = requestedQuantities.keySet().stream()
+        Map<UUID, Integer> sortedQuantities = new LinkedHashMap<>();
+        requestedQuantities.keySet().stream()
                 .sorted(Comparator.comparing(UUID::toString))
-                .toList();
+                .forEach(id -> sortedQuantities.put(id, requestedQuantities.get(id)));
 
-        // Acquire PESSIMISTIC_WRITE locks in deterministic ascending listing ID order
-        List<ClearanceListing> lockedListings = listingRepository.findAllByIdInForUpdate(sortedListingIds);
-        if (lockedListings.size() != sortedListingIds.size()) {
-            throw new ResourceNotFoundException("LISTING_NOT_FOUND", "One or more listings were not found");
+        // Fast-path Redis Lua stock gate before acquiring PostgreSQL locks
+        StockCacheService.ReserveOutcome redisOutcome = stockCacheService.tryReserve(sortedQuantities);
+        if (redisOutcome == StockCacheService.ReserveOutcome.INSUFFICIENT_STOCK) {
+            throw new ConflictException("INSUFFICIENT_STOCK", "Insufficient stock for one or more listings");
         }
+        boolean redisReserved = redisOutcome == StockCacheService.ReserveOutcome.RESERVED;
 
-        Set<UUID> storeIds = lockedListings.stream()
-                .map(listing -> listing.getStore().getId())
-                .collect(Collectors.toSet());
-        if (storeIds.size() != 1) {
-            throw new BadRequestException("MIXED_STORE_ORDER", "All items in an order must belong to the same store");
+        try {
+            return executeCreateOrderTransaction(
+                    userId, idempotencyKey, requestHash, sortedQuantities, redisReserved);
+        } catch (RuntimeException | Error ex) {
+            if (redisReserved) {
+                stockCacheService.releaseStock(sortedQuantities);
+            }
+            throw ex;
         }
+    }
 
-        UUID storeId = storeIds.iterator().next();
-        Store store = storeRepository.findActiveByIdWithOwner(storeId)
-                .orElseThrow(() -> new BadRequestException("STORE_INACTIVE", "Store is not active"));
+    private CreateOrderResult executeCreateOrderTransaction(
+            UUID userId,
+            String idempotencyKey,
+            String requestHash,
+            Map<UUID, Integer> sortedQuantities,
+            boolean redisReserved
+    ) {
+        return transactionTemplate.execute(status -> {
+            var existingKey = idempotencyKeyRepository.findByUserIdAndIdempotencyKey(userId, idempotencyKey);
+            if (existingKey.isPresent()) {
+                if (redisReserved) {
+                    stockCacheService.releaseStock(sortedQuantities);
+                }
+                return resolveIdempotencyReplay(existingKey.get(), requestHash);
+            }
 
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new UnauthorizedException("USER_NOT_FOUND", "Authenticated user not found"));
+            List<UUID> sortedListingIds = List.copyOf(sortedQuantities.keySet());
 
-        Instant now = Instant.now();
-        int totalCents = 0;
-        Order order = new Order(
-                UUID.randomUUID(),
-                user,
-                store,
-                OrderStatus.RESERVED,
-                0,
-                null,
-                now.plus(orderProperties.holdTtlMinutes(), ChronoUnit.MINUTES),
-                now,
-                now
-        );
+            // Acquire PESSIMISTIC_WRITE locks in deterministic ascending listing ID order
+            List<ClearanceListing> lockedListings = listingRepository.findAllByIdInForUpdate(sortedListingIds);
+            if (lockedListings.size() != sortedListingIds.size()) {
+                throw new ResourceNotFoundException("LISTING_NOT_FOUND", "One or more listings were not found");
+            }
 
-        Map<UUID, ClearanceListing> listingsById = lockedListings.stream()
-                .collect(Collectors.toMap(ClearanceListing::getId, Function.identity()));
+            Set<UUID> storeIds = lockedListings.stream()
+                    .map(listing -> listing.getStore().getId())
+                    .collect(Collectors.toSet());
+            if (storeIds.size() != 1) {
+                throw new BadRequestException("MIXED_STORE_ORDER", "All items in an order must belong to the same store");
+            }
 
-        for (UUID listingId : sortedListingIds) {
-            ClearanceListing listing = listingsById.get(listingId);
-            int requestedQty = requestedQuantities.get(listingId);
+            UUID storeId = storeIds.iterator().next();
+            Store store = storeRepository.findActiveByIdWithOwner(storeId)
+                    .orElseThrow(() -> new BadRequestException("STORE_INACTIVE", "Store is not active"));
 
-            validateListingAvailable(listing, requestedQty, now);
-            listing.decrementStock(requestedQty);
+            User user = userRepository.findById(userId)
+                    .orElseThrow(() -> new UnauthorizedException("USER_NOT_FOUND", "Authenticated user not found"));
 
-            int unitPriceCents = dynamicPricingService.computeEffectivePriceCents(
-                    listing.getOriginalPriceCents(),
-                    listing.getClearancePriceCents(),
-                    listing.getPickupEnd(),
+            Instant now = Instant.now();
+            int totalCents = 0;
+            List<OrderItem> orderItems = new ArrayList<>();
+            List<StockUpdateEvent> stockEvents = new ArrayList<>();
+
+            Map<UUID, ClearanceListing> listingsById = lockedListings.stream()
+                    .collect(Collectors.toMap(ClearanceListing::getId, Function.identity()));
+
+            for (UUID listingId : sortedListingIds) {
+                ClearanceListing listing = listingsById.get(listingId);
+                int requestedQty = sortedQuantities.get(listingId);
+
+                validateListingAvailable(listing, requestedQty, now);
+                listing.decrementStock(requestedQty);
+
+                int unitPriceCents = dynamicPricingService.computeEffectivePriceCents(
+                        listing.getOriginalPriceCents(),
+                        listing.getClearancePriceCents(),
+                        listing.getPickupEnd(),
+                        now
+                );
+                totalCents = Math.addExact(totalCents, Math.multiplyExact(unitPriceCents, requestedQty));
+
+                orderItems.add(new OrderItem(UUID.randomUUID(), listing, requestedQty, unitPriceCents));
+                stockEvents.add(StockUpdateEvent.from(listing, now));
+            }
+
+            Order finalizedOrder = new Order(
+                    UUID.randomUUID(),
+                    user,
+                    store,
+                    OrderStatus.RESERVED,
+                    totalCents,
+                    null,
+                    now.plus(orderProperties.holdTtlMinutes(), ChronoUnit.MINUTES),
+                    now,
                     now
             );
-            totalCents = Math.addExact(totalCents, Math.multiplyExact(unitPriceCents, requestedQty));
+            for (OrderItem item : orderItems) {
+                finalizedOrder.addItem(item);
+            }
 
-            order.addItem(new OrderItem(UUID.randomUUID(), listing, requestedQty, unitPriceCents));
+            Order savedOrder = orderRepository.save(finalizedOrder);
+            OrderResponse response = OrderResponse.from(savedOrder);
+
+            IdempotencyKey idempotencyRecord = new IdempotencyKey(
+                    UUID.randomUUID(),
+                    user,
+                    idempotencyKey,
+                    requestHash,
+                    HttpStatus.CREATED.value(),
+                    serializeResponse(response),
+                    now
+            );
+            idempotencyKeyRepository.save(idempotencyRecord);
+
+            stockUpdatePublisher.runAfterCommit(nearbyCacheService::evictAll);
+            stockUpdatePublisher.publishAllAfterCommit(stockEvents);
+
+            return new CreateOrderResult(HttpStatus.CREATED.value(), response);
+        });
+    }
+
+    private CreateOrderResult resolveIdempotencyReplay(IdempotencyKey saved, String requestHash) {
+        if (!saved.getRequestHash().equals(requestHash)) {
+            throw new ConflictException(
+                    "IDEMPOTENCY_KEY_CONFLICT",
+                    "Idempotency-Key was already used with a different request payload"
+            );
         }
-
-        Order finalizedOrder = new Order(
-                order.getId(),
-                user,
-                store,
-                OrderStatus.RESERVED,
-                totalCents,
-                null,
-                order.getExpiresAt(),
-                now,
-                now
-        );
-        for (OrderItem item : order.getItems()) {
-            finalizedOrder.addItem(new OrderItem(
-                    item.getId(),
-                    item.getListing(),
-                    item.getQuantity(),
-                    item.getLockedUnitPriceCents()
-            ));
-        }
-
-        Order savedOrder = orderRepository.save(finalizedOrder);
-        OrderResponse response = OrderResponse.from(savedOrder);
-
-        IdempotencyKey idempotencyRecord = new IdempotencyKey(
-                UUID.randomUUID(),
-                user,
-                idempotencyKey,
-                requestHash,
-                HttpStatus.CREATED.value(),
-                serializeResponse(response),
-                now
-        );
-        idempotencyKeyRepository.save(idempotencyRecord);
-
-        return new CreateOrderResult(HttpStatus.CREATED.value(), response);
+        return new CreateOrderResult(saved.getResponseStatus(), deserializeResponse(saved.getResponseBody()));
     }
 
     @Transactional
@@ -218,6 +271,21 @@ public class OrderService {
         order.setStatus(OrderStatus.CONFIRMED);
         order.setPickupOtp(generateSixDigitOtp());
         Order saved = orderRepository.save(order);
+
+        outboxService.recordEvent(
+                "ORDER",
+                saved.getId(),
+                OutboxService.EVENT_ORDER_CONFIRMED,
+                Map.of(
+                        "orderId", saved.getId(),
+                        "userId", saved.getUser().getId(),
+                        "storeId", saved.getStore().getId(),
+                        "totalCents", saved.getTotalCents(),
+                        "pickupOtp", saved.getPickupOtp(),
+                        "confirmedAt", Instant.now()
+                )
+        );
+
         return OrderResponse.from(saved);
     }
 
@@ -322,9 +390,20 @@ public class OrderService {
                 .toList();
         List<ClearanceListing> listings = listingRepository.findAllByIdInForUpdate(sortedIds);
 
+        List<StockUpdateEvent> events = new ArrayList<>(listings.size());
+        Map<UUID, Integer> restoredQuantities = new LinkedHashMap<>();
         for (ClearanceListing listing : listings) {
-            listing.restoreStock(qtyByListingId.getOrDefault(listing.getId(), 0), now);
+            int qty = qtyByListingId.getOrDefault(listing.getId(), 0);
+            listing.restoreStock(qty, now);
+            restoredQuantities.put(listing.getId(), qty);
+            events.add(StockUpdateEvent.from(listing, now));
         }
+
+        stockUpdatePublisher.runAfterCommit(() -> {
+            stockCacheService.releaseStock(restoredQuantities);
+            nearbyCacheService.evictAll();
+        });
+        stockUpdatePublisher.publishAllAfterCommit(events);
     }
 
     private static void validateListingAvailable(ClearanceListing listing, int requestedQty, Instant now) {

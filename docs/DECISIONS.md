@@ -124,5 +124,39 @@
   - `SKIP LOCKED` allows multiple sweeper instances to process disjoint batches concurrently without lock contention or duplicate stock restoration.
   - Restoring listing stock in ascending `listingId` order ensures the sweeper cannot deadlock with active checkout transactions.
 
+---
+
+## ADR-012: Atomic Redis Lua Stock Gate with PostgreSQL Rollback Compensation
+
+- **Status:** Accepted
+- **Context:** In the v1 baseline benchmark, 180 oversell requests out of 200 concurrent checkout attempts waited on PostgreSQL `PESSIMISTIC_WRITE` row locks and HikariCP connections, pushing `p95` latency to `772.49 ms`.
+- **Decision:** Seed `listing:stock:{listingId}` in Redis (TTL until `pickupEnd`) and evaluate an atomic multi-key Lua script (`reserve_stock.lua`) after the idempotency check and before opening the PostgreSQL write transaction. Fast-reject (`409 Conflict`) on `0`, fall back to PostgreSQL on `-1` (cache miss), and compensate via `INCRBY` (`release_stock.lua`, guarded by `EXISTS`) if the PostgreSQL transaction fails or rolls back.
+- **Rationale:**
+  - Rejects oversell bursts in sub-millisecond in-memory Redis execution without acquiring PostgreSQL row locks.
+  - Preserves PostgreSQL as the durable source of truth: cache misses safely fall back to `PESSIMISTIC_WRITE`, and rollback/cancellation/expiry compensation keeps Redis aligned with committed DB stock.
+
+---
+
+## ADR-013: Live Stock SSE Feed Backed by Redis Pub/Sub
+
+- **Status:** Accepted
+- **Context:** Customers viewing a store's live clearance feed via Server-Sent Events (`GET /api/v1/stores/{storeId}/listings/stream`) may be connected to any API instance behind a load balancer, while reservations may commit on a different instance.
+- **Decision:** Publish `StockUpdateEvent` payloads to the Redis Pub/Sub channel `clearplate:stock-updates` only **after** the PostgreSQL transaction commits (`TransactionSynchronizationManager`), and fan out events to connected `SseEmitter` clients via `RedisMessageListenerContainer`.
+- **Rationale:**
+  - Decouples SSE emitter registries across stateless replicas so every connected client receives live stock updates regardless of which instance processed the order.
+  - Publishing `afterCommit` prevents phantom stock-change notifications if a database transaction rolls back.
+
+---
+
+## ADR-014: Transactional Outbox Pattern Instead of Direct `KafkaTemplate.send()`
+
+- **Status:** Accepted
+- **Context:** Calling `KafkaTemplate.send()` directly inside `@Transactional` business methods creates a dual-write hazard: if Kafka succeeds and the DB rolls back, downstream consumers act on nonexistent state; if the DB commits and Kafka fails, events are permanently lost.
+- **Decision:** Persist `OutboxEvent` rows (`DROP_CREATED`, `ORDER_CONFIRMED`) in `outbox_events` within the **same ACID PostgreSQL transaction** as the domain mutation, then poll with `FOR UPDATE SKIP LOCKED` in `OutboxPublisher` to publish to Kafka (`acks=all`) and mark `PROCESSED`.
+- **Rationale:**
+  - Guarantees atomic persistence of domain state and outbox events with at-least-once Kafka delivery semantics.
+  - Paired with `@RetryableTopic` and `.dlt` Dead-Letter Topics on `NotificationEventConsumer`, transient consumer failures retry cleanly without blocking healthy partitions.
+
+
 
 

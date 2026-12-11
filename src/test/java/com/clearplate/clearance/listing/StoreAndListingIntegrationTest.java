@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.clearplate.clearance.BaseIntegrationTest;
 import com.clearplate.clearance.auth.RefreshTokenRepository;
 import com.clearplate.clearance.auth.Role;
 import com.clearplate.clearance.auth.User;
@@ -17,6 +18,7 @@ import com.clearplate.clearance.auth.dto.AuthResponse;
 import com.clearplate.clearance.auth.dto.RegisterRequest;
 import com.clearplate.clearance.listing.dto.CreateListingRequest;
 import com.clearplate.clearance.listing.dto.ListingResponse;
+import com.clearplate.clearance.outbox.OutboxEventRepository;
 import com.clearplate.clearance.store.Store;
 import com.clearplate.clearance.store.StoreRepository;
 import com.clearplate.clearance.store.dto.CreateStoreRequest;
@@ -35,23 +37,15 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
-@Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
-class StoreAndListingIntegrationTest {
-
-    @Container
-    @ServiceConnection
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
+class StoreAndListingIntegrationTest extends BaseIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
@@ -74,12 +68,15 @@ class StoreAndListingIntegrationTest {
     @Autowired
     private EntityManagerFactory entityManagerFactory;
 
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private StringRedisTemplate stringRedisTemplate;
+
     @BeforeEach
     void cleanDatabase() {
-        listingRepository.deleteAll();
-        storeRepository.deleteAll();
-        refreshTokenRepository.deleteAll();
-        userRepository.deleteAll();
+        resetState();
     }
 
     @Test
