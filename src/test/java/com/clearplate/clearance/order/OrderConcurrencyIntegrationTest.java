@@ -2,6 +2,7 @@ package com.clearplate.clearance.order;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.clearplate.clearance.BaseIntegrationTest;
 import com.clearplate.clearance.auth.RefreshTokenRepository;
 import com.clearplate.clearance.auth.Role;
 import com.clearplate.clearance.auth.User;
@@ -14,6 +15,7 @@ import com.clearplate.clearance.listing.ListingStatus;
 import com.clearplate.clearance.order.dto.CreateOrderRequest;
 import com.clearplate.clearance.order.dto.OrderItemRequest;
 import com.clearplate.clearance.order.dto.OrderResponse;
+import com.clearplate.clearance.outbox.OutboxEventRepository;
 import com.clearplate.clearance.store.Store;
 import com.clearplate.clearance.store.StoreRepository;
 import java.math.BigDecimal;
@@ -32,25 +34,19 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
-@Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class OrderConcurrencyIntegrationTest {
-
-    @Container
-    @ServiceConnection
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
+@AutoConfigureMockMvc
+class OrderConcurrencyIntegrationTest extends BaseIntegrationTest {
 
     @Autowired
     private TestRestTemplate restTemplate;
@@ -73,14 +69,15 @@ class OrderConcurrencyIntegrationTest {
     @Autowired
     private IdempotencyKeyRepository idempotencyKeyRepository;
 
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private StringRedisTemplate stringRedisTemplate;
+
     @BeforeEach
     void cleanDatabase() {
-        idempotencyKeyRepository.deleteAll();
-        orderRepository.deleteAll();
-        listingRepository.deleteAll();
-        storeRepository.deleteAll();
-        refreshTokenRepository.deleteAll();
-        userRepository.deleteAll();
+        resetState();
     }
 
     @Test

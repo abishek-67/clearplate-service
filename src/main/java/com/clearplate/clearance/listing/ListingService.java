@@ -5,10 +5,13 @@ import com.clearplate.clearance.common.exception.ResourceNotFoundException;
 import com.clearplate.clearance.listing.dto.CreateListingRequest;
 import com.clearplate.clearance.listing.dto.ListingResponse;
 import com.clearplate.clearance.listing.dto.NearbyListingResponse;
+import com.clearplate.clearance.listing.dto.StockUpdateEvent;
+import com.clearplate.clearance.outbox.OutboxService;
 import com.clearplate.clearance.store.Store;
 import com.clearplate.clearance.store.StoreRepository;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -24,15 +27,27 @@ public class ListingService {
     private final ClearanceListingRepository listingRepository;
     private final StoreRepository storeRepository;
     private final DynamicPricingService dynamicPricingService;
+    private final StockCacheService stockCacheService;
+    private final NearbyCacheService nearbyCacheService;
+    private final StockUpdatePublisher stockUpdatePublisher;
+    private final OutboxService outboxService;
 
     public ListingService(
             ClearanceListingRepository listingRepository,
             StoreRepository storeRepository,
-            DynamicPricingService dynamicPricingService
+            DynamicPricingService dynamicPricingService,
+            StockCacheService stockCacheService,
+            NearbyCacheService nearbyCacheService,
+            StockUpdatePublisher stockUpdatePublisher,
+            OutboxService outboxService
     ) {
         this.listingRepository = listingRepository;
         this.storeRepository = storeRepository;
         this.dynamicPricingService = dynamicPricingService;
+        this.stockCacheService = stockCacheService;
+        this.nearbyCacheService = nearbyCacheService;
+        this.stockUpdatePublisher = stockUpdatePublisher;
+        this.outboxService = outboxService;
     }
 
     @Transactional
@@ -60,6 +75,29 @@ public class ListingService {
         );
 
         ClearanceListing saved = listingRepository.save(listing);
+
+        outboxService.recordEvent(
+                "LISTING",
+                saved.getId(),
+                OutboxService.EVENT_DROP_CREATED,
+                Map.of(
+                        "listingId", saved.getId(),
+                        "storeId", store.getId(),
+                        "storeName", store.getName(),
+                        "itemName", saved.getItemName(),
+                        "clearancePriceCents", saved.getClearancePriceCents(),
+                        "totalQty", saved.getTotalQty(),
+                        "pickupEnd", saved.getPickupEnd()
+                )
+        );
+
+        StockUpdateEvent stockEvent = StockUpdateEvent.from(saved, saved.getCreatedAt());
+        stockUpdatePublisher.runAfterCommit(() -> {
+            stockCacheService.seedStock(saved.getId(), saved.getTotalQty(), saved.getPickupEnd());
+            nearbyCacheService.evictAll();
+        });
+        stockUpdatePublisher.publishAfterCommit(stockEvent);
+
         return toListingResponse(saved);
     }
 
@@ -84,12 +122,25 @@ public class ListingService {
 
         listing.setStatus(ListingStatus.CANCELLED);
         ClearanceListing saved = listingRepository.save(listing);
+
+        StockUpdateEvent stockEvent = StockUpdateEvent.from(saved, Instant.now());
+        stockUpdatePublisher.runAfterCommit(() -> {
+            stockCacheService.evictStock(saved.getId());
+            nearbyCacheService.evictAll();
+        });
+        stockUpdatePublisher.publishAfterCommit(stockEvent);
+
         return toListingResponse(saved);
     }
 
     @Transactional(readOnly = true)
     public Page<NearbyListingResponse> findNearby(double lat, double lng, double radiusKm, int page, int size) {
         validateNearbyParams(lat, lng, radiusKm, page, size);
+
+        var cached = nearbyCacheService.get(lat, lng, radiusKm, page, size);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
 
         double latDelta = Math.toDegrees(radiusKm / EARTH_RADIUS_KM);
         double cosLat = Math.max(Math.cos(Math.toRadians(lat)), 1e-4);
@@ -104,7 +155,7 @@ public class ListingService {
                 lat, lng, radiusKm, minLat, maxLat, minLng, maxLng, PageRequest.of(page, size)
         );
 
-        return projections.map(proj -> new NearbyListingResponse(
+        Page<NearbyListingResponse> result = projections.map(proj -> new NearbyListingResponse(
                 proj.getListingId(),
                 proj.getStoreId(),
                 proj.getStoreName(),
@@ -120,6 +171,9 @@ public class ListingService {
                 ),
                 proj.getPickupEnd()
         ));
+
+        nearbyCacheService.put(lat, lng, radiusKm, page, size, result);
+        return result;
     }
 
     private ListingResponse toListingResponse(ClearanceListing listing) {
