@@ -12,6 +12,7 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
@@ -54,6 +55,16 @@ public class GlobalExceptionHandler {
                 "Malformed Request",
                 "Request body is missing or contains invalid values",
                 "MALFORMED_REQUEST"
+        );
+    }
+
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ProblemDetail handleMissingHeader(MissingRequestHeaderException ex) {
+        return createProblemDetail(
+                HttpStatus.BAD_REQUEST,
+                "Missing Required Header",
+                "Required header '" + ex.getHeaderName() + "' is missing",
+                "MISSING_HEADER"
         );
     }
 

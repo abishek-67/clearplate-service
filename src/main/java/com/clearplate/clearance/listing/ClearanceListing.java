@@ -150,6 +150,26 @@ public class ClearanceListing {
         this.status = status;
     }
 
+    public void decrementStock(int quantity) {
+        if (quantity <= 0 || availableQty < quantity) {
+            throw new IllegalStateException("Insufficient stock to decrement");
+        }
+        this.availableQty -= quantity;
+        if (this.availableQty == 0) {
+            this.status = ListingStatus.SOLD_OUT;
+        }
+    }
+
+    public void restoreStock(int quantity, Instant now) {
+        if (quantity <= 0) {
+            return;
+        }
+        this.availableQty = Math.min(this.totalQty, this.availableQty + quantity);
+        if (this.status == ListingStatus.SOLD_OUT && this.availableQty > 0 && this.pickupEnd.isAfter(now)) {
+            this.status = ListingStatus.ACTIVE;
+        }
+    }
+
     public long getVersion() {
         return version;
     }
