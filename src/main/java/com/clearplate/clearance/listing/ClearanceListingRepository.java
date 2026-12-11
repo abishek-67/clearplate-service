@@ -1,11 +1,13 @@
 package com.clearplate.clearance.listing;
 
+import jakarta.persistence.LockModeType;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -27,6 +29,10 @@ public interface ClearanceListingRepository extends JpaRepository<ClearanceListi
             WHERE l.id = :listingId
             """)
     Optional<ClearanceListing> findByIdWithStoreAndOwner(@Param("listingId") UUID listingId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT l FROM ClearanceListing l WHERE l.id IN :ids ORDER BY l.id ASC")
+    List<ClearanceListing> findAllByIdInForUpdate(@Param("ids") List<UUID> ids);
 
     @Query(
             value = """

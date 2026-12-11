@@ -49,3 +49,5 @@ app:
     refresh-expiration-days: ${JWT_REFRESH_EXPIRATION_DAYS:7}
   order:
     hold-ttl-minutes: 5
+    expiry-sweep-ms: 30000
+    expiry-batch-size: 50

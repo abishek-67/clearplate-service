@@ -91,4 +91,38 @@
   - Fetching a page of nearby listings executes at most 2 SQL statements (data query + count query) regardless of page size or number of distinct stores.
   - Prevents hidden lazy-loading round trips during flash-sale traffic spikes.
 
+---
+
+## ADR-009: Deadlock-Free Multi-Item Checkout via Sorted `PESSIMISTIC_WRITE` Locks
+
+- **Status:** Accepted
+- **Context:** During flash-sale clearance rushes, concurrent customers frequently check out carts containing overlapping items in different orders (e.g., `[Item A, Item B]` vs. `[Item B, Item A]`). Acquiring row locks in request order creates a circular wait and causes PostgreSQL deadlocks (`40P01`).
+- **Decision:** Sort requested `listingId`s in deterministic ascending order and acquire `PESSIMISTIC_WRITE` (`SELECT ... FROM clearance_listings WHERE id IN :ids ORDER BY id ASC FOR UPDATE`) locks in a single SQL statement before checking availability or decrementing `available_qty`.
+- **Rationale:**
+  - Enforcing a strict global lock-acquisition order eliminates circular wait conditions, preventing multi-item checkout deadlocks at the database level.
+  - Serializing updates only on the contested `clearance_listings` rows (without locking `stores` rows) guarantees zero overselling while keeping throughput high across distinct items.
+
+---
+
+## ADR-010: Persist `Idempotency-Key` Records Inside the Checkout Transaction
+
+- **Status:** Accepted
+- **Context:** Mobile clients retrying `POST /api/v1/orders` after network timeouts must not create duplicate reservations or double-decrement clearance stock.
+- **Decision:** Store `(user_id, idempotency_key, request_hash, response_status, response_body)` in `idempotency_keys` within the **same `@Transactional` boundary** as stock decrement and order insertion.
+- **Rationale:**
+  - Guarantees atomicity: either both the order/stock change and idempotency record commit together, or both roll back together—preventing phantom idempotency entries or unrecorded orders.
+  - Comparing SHA-256 `request_hash` detects accidental key reuse with a mutated payload and fails fast with `409 Conflict`.
+
+---
+
+## ADR-011: Multi-Instance-Safe Hold Expiry via `FOR UPDATE SKIP LOCKED`
+
+- **Status:** Accepted
+- **Context:** Unconfirmed `RESERVED` holds must expire after `app.order.hold-ttl-minutes` (5 minutes) and return stock to `ACTIVE` listings. When multiple service replicas run the scheduled expiry sweeper concurrently, naive `SELECT ... FOR UPDATE` queries would block workers on the same rows or double-restore stock.
+- **Decision:** Query expired holds using `SELECT * FROM orders WHERE status = 'RESERVED' AND expires_at <= NOW() ORDER BY expires_at ASC LIMIT :batchSize FOR UPDATE SKIP LOCKED`, then restore listing stock under sorted `PESSIMISTIC_WRITE` locks and transition orders to `EXPIRED`.
+- **Rationale:**
+  - `SKIP LOCKED` allows multiple sweeper instances to process disjoint batches concurrently without lock contention or duplicate stock restoration.
+  - Restoring listing stock in ascending `listingId` order ensures the sweeper cannot deadlock with active checkout transactions.
+
+
 
