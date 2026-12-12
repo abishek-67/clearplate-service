@@ -71,3 +71,7 @@ app:
   outbox:
     poll-ms: 1000
     batch-size: 50
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %5p [%X{requestId}] [%t] %-40.40logger{39} : %m%n"
